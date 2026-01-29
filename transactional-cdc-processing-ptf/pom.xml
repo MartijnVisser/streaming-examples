@@ -206,7 +206,7 @@
       <scope>test</scope>
     </dependency>
 
-    <!-- Jackson for JSON serialization -->
+    <!-- Jackson for JSON serialization (used by tests for JSON assertions) -->
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>

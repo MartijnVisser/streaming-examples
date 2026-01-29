@@ -29,10 +29,6 @@ import org.apache.flink.types.RowKind;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-
 import dev.morling.demos.txbuffering.model.OrderLine;
 import dev.morling.demos.txbuffering.model.OrderWithLines;
 
@@ -59,56 +55,124 @@ import static org.apache.flink.table.annotation.ArgumentTrait.SET_SEMANTIC_TABLE
 )
 public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implements ChangelogFunction {
 
+    private static final Logger LOG = LoggerFactory.getLogger(TxAwareJoinAndAggregatePTF.class);
+
     @Override
     public ChangelogMode getChangelogMode(ChangelogContext changelogContext) {
-        // Indicates that this PTF can emit INSERT and DELETE rows
         return ChangelogMode.all();
     }
 
-    private static final Logger LOG = LoggerFactory.getLogger(TxAwareJoinAndAggregatePTF.class);
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
+    /**
+     * Buffered order CDC event.
+     */
+    public static class BufferedOrderEvent {
+
+        public String op;
+        public Long id;
+        public Integer orderDate;
+        public Integer purchaser;
+        public String shippingAddress;
+
+        public BufferedOrderEvent() {
+        }
+
+        public BufferedOrderEvent(String op, Long id, Integer orderDate, Integer purchaser, String shippingAddress) {
+            this.op = op;
+            this.id = id;
+            this.orderDate = orderDate;
+            this.purchaser = purchaser;
+            this.shippingAddress = shippingAddress;
+        }
+    }
+
+    /**
+     * Buffered order line CDC event.
+     */
+    public static class BufferedOrderLineEvent {
+
+        public String op;
+        public Integer id;
+        public Long orderId;
+        public Integer productId;
+        public Integer quantity;
+        public String price;
+
+        public BufferedOrderLineEvent() {
+        }
+
+        public BufferedOrderLineEvent(String op, Integer id, Long orderId, Integer productId, Integer quantity, String price) {
+            this.op = op;
+            this.id = id;
+            this.orderId = orderId;
+            this.productId = productId;
+            this.quantity = quantity;
+            this.price = price;
+        }
+    }
+
+    /**
+     * Tracks a pending transaction's state including expected/actual counts and buffered events.
+     */
+    public static class TransactionInfo {
+
+        public long commitLsn;
+        public int expectedOrders;
+        public int expectedLines;
+        public int actualOrders;
+        public int actualLines;
+        public List<BufferedOrderEvent> orderEvents;
+        public List<BufferedOrderLineEvent> lineEvents;
+
+        public TransactionInfo() {
+            this.orderEvents = new ArrayList<>();
+            this.lineEvents = new ArrayList<>();
+        }
+
+        public TransactionInfo(long commitLsn) {
+            this.commitLsn = commitLsn;
+            this.orderEvents = new ArrayList<>();
+            this.lineEvents = new ArrayList<>();
+        }
+
+        public boolean isComplete() {
+            return expectedOrders == actualOrders && expectedLines == actualLines
+                    && (expectedOrders > 0 || expectedLines > 0);
+        }
+    }
 
     /**
      * Main evaluation method that processes incoming events.
-     * Each data view is declared as a separate @StateHint parameter.
+     * State is managed via three MapView/ListView parameters.
      */
     public void eval(
             Context ctx,
-            // State entries - each MapView/ListView must be a separate parameter
-            @StateHint MapView<String, String> expectedCounts,
-            @StateHint MapView<String, String> actualCounts,
-            @StateHint MapView<String, String> bufferedOrders,
-            @StateHint MapView<String, String> bufferedLines,
-            @StateHint MapView<Long, String> orderState,
+            @StateHint MapView<String, TransactionInfo> pendingTransactions,
+            @StateHint MapView<Long, OrderWithLines> orderState,
             @StateHint ListView<String> pendingTxIds,
-            @StateHint MapView<String, Long> txIdToCommitLsn,
-            // Table arguments
             @ArgumentHint(value = {SET_SEMANTIC_TABLE, OPTIONAL_PARTITION_BY}, name = "orders") Row order,
             @ArgumentHint(value = {SET_SEMANTIC_TABLE, OPTIONAL_PARTITION_BY}, name = "orderLines") Row orderLine,
             @ArgumentHint(value = {SET_SEMANTIC_TABLE, OPTIONAL_PARTITION_BY}, name = "transactions") Row transaction) throws Exception {
 
         if (transaction != null) {
-            processTransaction(expectedCounts, actualCounts, pendingTxIds, txIdToCommitLsn, transaction);
+            processTransaction(pendingTransactions, pendingTxIds, transaction);
         }
         else if (order != null) {
-            processOrder(actualCounts, bufferedOrders, pendingTxIds, order);
+            processOrder(pendingTransactions, pendingTxIds, order);
         }
         else if (orderLine != null) {
-            processOrderLine(actualCounts, bufferedLines, pendingTxIds, orderLine);
+            processOrderLine(pendingTransactions, pendingTxIds, orderLine);
         }
 
-        tryEmit(expectedCounts, actualCounts, bufferedOrders, bufferedLines, orderState, pendingTxIds, txIdToCommitLsn);
+        tryEmit(pendingTransactions, orderState, pendingTxIds);
     }
 
     private void processTransaction(
-            MapView<String, String> expectedCounts,
-            MapView<String, String> actualCounts,
+            MapView<String, TransactionInfo> pendingTransactions,
             ListView<String> pendingTxIds,
-            MapView<String, Long> txIdToCommitLsn,
             Row transaction) throws Exception {
         String status = transaction.getFieldAs("status");
         if (!"END".equals(status)) {
-            return; // Only process END events which have the complete transaction info
+            return;
         }
 
         String fullId = transaction.getFieldAs("id");
@@ -117,14 +181,14 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
 
         LOG.debug("Processing transaction END: txId={}, commitLsn={}", txId, commitLsn);
 
-        // Store the commitLsn for this txId
-        txIdToCommitLsn.put(txId, commitLsn);
+        TransactionInfo txInfo = pendingTransactions.get(txId);
+        if (txInfo == null) {
+            txInfo = new TransactionInfo(commitLsn);
+        }
+        else {
+            txInfo.commitLsn = commitLsn;
+        }
 
-        // Parse data_collections to get expected counts
-        int expectedOrdersCount = 0;
-        int expectedLinesCount = 0;
-
-        @SuppressWarnings("unchecked")
         Row[] dataCollections = transaction.getFieldAs("data_collections");
         if (dataCollections != null) {
             for (Row dc : dataCollections) {
@@ -134,27 +198,20 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
                     count = 0;
                 }
                 if ("inventory.orders".equals(collection)) {
-                    expectedOrdersCount = count;
+                    txInfo.expectedOrders = count;
                 }
                 else if ("inventory.order_lines".equals(collection)) {
-                    expectedLinesCount = count;
+                    txInfo.expectedLines = count;
                 }
             }
         }
 
-        expectedCounts.put(txId, expectedOrdersCount + ":" + expectedLinesCount);
-
-        // Initialize actual counts if not present
-        if (actualCounts.get(txId) == null) {
-            actualCounts.put(txId, "0:0");
-        }
-
+        pendingTransactions.put(txId, txInfo);
         addToPendingIfNotPresent(pendingTxIds, txId);
     }
 
     private void processOrder(
-            MapView<String, String> actualCounts,
-            MapView<String, String> bufferedOrders,
+            MapView<String, TransactionInfo> pendingTransactions,
             ListView<String> pendingTxIds,
             Row order) throws Exception {
         Row txRow = order.getFieldAs("transaction");
@@ -168,21 +225,21 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
 
         LOG.debug("Processing order event: txId={}", txId);
 
-        // Buffer the order event
-        String buffered = bufferedOrders.get(txId);
-        List<String> events = buffered != null ? parseJsonList(buffered) : new ArrayList<>();
-        events.add(serializeOrderEvent(order));
-        bufferedOrders.put(txId, OBJECT_MAPPER.writeValueAsString(events));
+        TransactionInfo txInfo = pendingTransactions.get(txId);
+        if (txInfo == null) {
+            txInfo = new TransactionInfo();
+        }
 
-        // Increment actual count
-        incrementActualCount(actualCounts, txId, true);
+        BufferedOrderEvent event = extractOrderEvent(order);
+        txInfo.orderEvents.add(event);
+        txInfo.actualOrders++;
 
+        pendingTransactions.put(txId, txInfo);
         addToPendingIfNotPresent(pendingTxIds, txId);
     }
 
     private void processOrderLine(
-            MapView<String, String> actualCounts,
-            MapView<String, String> bufferedLines,
+            MapView<String, TransactionInfo> pendingTransactions,
             ListView<String> pendingTxIds,
             Row orderLine) throws Exception {
         Row txRow = orderLine.getFieldAs("transaction");
@@ -196,101 +253,98 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
 
         LOG.debug("Processing order_line event: txId={}", txId);
 
-        // Buffer the order line event
-        String buffered = bufferedLines.get(txId);
-        List<String> events = buffered != null ? parseJsonList(buffered) : new ArrayList<>();
-        events.add(serializeOrderLineEvent(orderLine));
-        bufferedLines.put(txId, OBJECT_MAPPER.writeValueAsString(events));
+        TransactionInfo txInfo = pendingTransactions.get(txId);
+        if (txInfo == null) {
+            txInfo = new TransactionInfo();
+        }
 
-        // Increment actual count
-        incrementActualCount(actualCounts, txId, false);
+        BufferedOrderLineEvent event = extractOrderLineEvent(orderLine);
+        txInfo.lineEvents.add(event);
+        txInfo.actualLines++;
 
+        pendingTransactions.put(txId, txInfo);
         addToPendingIfNotPresent(pendingTxIds, txId);
     }
 
     private void tryEmit(
-            MapView<String, String> expectedCounts,
-            MapView<String, String> actualCounts,
-            MapView<String, String> bufferedOrders,
-            MapView<String, String> bufferedLines,
-            MapView<Long, String> orderState,
-            ListView<String> pendingTxIds,
-            MapView<String, Long> txIdToCommitLsn) throws Exception {
-        // Get pending txIds sorted by commitLsn
-        List<TxInfo> pendingWithLsn = new ArrayList<>();
+            MapView<String, TransactionInfo> pendingTransactions,
+            MapView<Long, OrderWithLines> orderState,
+            ListView<String> pendingTxIds) throws Exception {
+        List<TxWithLsn> pendingWithLsn = new ArrayList<>();
         for (String txId : pendingTxIds.get()) {
-            Long commitLsn = txIdToCommitLsn.get(txId);
-            if (commitLsn != null) {
-                pendingWithLsn.add(new TxInfo(txId, commitLsn));
+            TransactionInfo txInfo = pendingTransactions.get(txId);
+            if (txInfo != null && txInfo.commitLsn > 0) {
+                pendingWithLsn.add(new TxWithLsn(txId, txInfo.commitLsn));
             }
         }
-        pendingWithLsn.sort(Comparator.comparingLong(TxInfo::commitLsn));
+        pendingWithLsn.sort(Comparator.comparingLong(TxWithLsn::commitLsn));
 
-        for (TxInfo txInfo : pendingWithLsn) {
-            String txId = txInfo.txId();
-            if (isComplete(expectedCounts, actualCounts, txId)) {
-                long commitLsn = txInfo.commitLsn();
+        for (TxWithLsn tx : pendingWithLsn) {
+            String txId = tx.txId();
+            TransactionInfo txInfo = pendingTransactions.get(txId);
+
+            if (txInfo != null && txInfo.isComplete()) {
+                long commitLsn = txInfo.commitLsn;
                 LOG.debug("Transaction complete: txId={}, commitLsn={}", txId, commitLsn);
 
-                // Process this transaction
-                processCompletedTransaction(bufferedOrders, bufferedLines, orderState, txId, commitLsn);
+                processCompletedTransaction(orderState, txInfo, commitLsn);
 
-                // Cleanup this transaction
-                cleanup(expectedCounts, actualCounts, bufferedOrders, bufferedLines, pendingTxIds, txIdToCommitLsn, txId);
+                pendingTransactions.remove(txId);
+                removePending(pendingTxIds, txId);
             }
             else {
-                // Earlier transaction not complete - stop processing
                 break;
             }
         }
     }
 
     private void processCompletedTransaction(
-            MapView<String, String> bufferedOrders,
-            MapView<String, String> bufferedLines,
-            MapView<Long, String> orderState,
-            String txId, long commitLsn) throws Exception {
-        // Get buffered events
-        String ordersJson = bufferedOrders.get(txId);
-        String linesJson = bufferedLines.get(txId);
+            MapView<Long, OrderWithLines> orderState,
+            TransactionInfo txInfo,
+            long commitLsn) throws Exception {
 
-        List<String> orderEvents = ordersJson != null ? parseJsonList(ordersJson) : new ArrayList<>();
-        List<String> lineEvents = linesJson != null ? parseJsonList(linesJson) : new ArrayList<>();
+        LOG.debug("Processing transaction with {} orders and {} lines",
+                txInfo.orderEvents.size(), txInfo.lineEvents.size());
 
-        LOG.debug("Processing transaction {} with {} orders and {} lines", txId, orderEvents.size(), lineEvents.size());
-
-        // Track which orders were modified in this transaction
         Map<Long, OrderWithLines> modifiedOrders = new HashMap<>();
 
-        // Process order events first
-        for (String orderJson : orderEvents) {
-            Map<String, Object> event = parseEvent(orderJson);
-            String op = (String) event.get("op");
-            long orderId = getOrderId(event);
+        for (BufferedOrderEvent event : txInfo.orderEvents) {
+            long orderId = event.id;
 
-            // Get current state
-            String existingJson = orderState.get(orderId);
-            OrderWithLines existing = existingJson != null ? OBJECT_MAPPER.readValue(existingJson, OrderWithLines.class) : null;
+            OrderWithLines existing = orderState.get(orderId);
+            if (existing == null) {
+                existing = modifiedOrders.get(orderId);
+            }
 
-            if ("c".equals(op) || "r".equals(op)) {
-                // Create new order
-                OrderWithLines newOrder = createOrderFromEvent(event, commitLsn);
+            if ("c".equals(event.op) || "r".equals(event.op)) {
+                OrderWithLines newOrder = OrderWithLines.create(
+                        orderId,
+                        LocalDate.ofEpochDay(event.orderDate),
+                        event.purchaser,
+                        event.shippingAddress,
+                        commitLsn);
                 modifiedOrders.put(orderId, newOrder);
             }
-            else if ("u".equals(op)) {
-                // Update existing order
+            else if ("u".equals(event.op)) {
                 if (existing != null) {
-                    OrderWithLines updated = updateOrderFromEvent(existing, event, commitLsn);
+                    OrderWithLines updated = existing.withUpdatedOrder(
+                            LocalDate.ofEpochDay(event.orderDate),
+                            event.purchaser,
+                            event.shippingAddress,
+                            commitLsn);
                     modifiedOrders.put(orderId, updated);
                 }
                 else {
-                    // Order doesn't exist yet, create it
-                    OrderWithLines newOrder = createOrderFromEvent(event, commitLsn);
+                    OrderWithLines newOrder = OrderWithLines.create(
+                            orderId,
+                            LocalDate.ofEpochDay(event.orderDate),
+                            event.purchaser,
+                            event.shippingAddress,
+                            commitLsn);
                     modifiedOrders.put(orderId, newOrder);
                 }
             }
-            else if ("d".equals(op)) {
-                // Delete order
+            else if ("d".equals(event.op)) {
                 if (existing != null) {
                     OrderWithLines deleted = existing.markDeleted(commitLsn);
                     modifiedOrders.put(orderId, deleted);
@@ -298,20 +352,13 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
             }
         }
 
-        // Process order line events
-        for (String lineJson : lineEvents) {
-            Map<String, Object> event = parseEvent(lineJson);
-            String op = (String) event.get("op");
-            long orderId = getOrderIdFromLine(event);
-            int lineId = getLineId(event);
+        for (BufferedOrderLineEvent event : txInfo.lineEvents) {
+            long orderId = event.orderId;
+            int lineId = event.id;
 
-            // Get current order (from modified or from state)
             OrderWithLines order = modifiedOrders.get(orderId);
             if (order == null) {
-                String existingJson = orderState.get(orderId);
-                if (existingJson != null) {
-                    order = OBJECT_MAPPER.readValue(existingJson, OrderWithLines.class);
-                }
+                order = orderState.get(orderId);
             }
 
             if (order == null) {
@@ -319,77 +366,39 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
                 continue;
             }
 
-            if ("c".equals(op) || "r".equals(op) || "u".equals(op)) {
-                OrderLine line = createOrderLineFromEvent(event);
+            if ("c".equals(event.op) || "r".equals(event.op) || "u".equals(event.op)) {
+                OrderLine line = new OrderLine(
+                        lineId,
+                        (int) orderId,
+                        event.productId,
+                        event.quantity,
+                        new BigDecimal(event.price));
                 order = order.withLine(line, commitLsn);
             }
-            else if ("d".equals(op)) {
+            else if ("d".equals(event.op)) {
                 order = order.withoutLine(lineId, commitLsn);
             }
 
             modifiedOrders.put(orderId, order);
         }
 
-        // Emit results and update state
         for (Map.Entry<Long, OrderWithLines> entry : modifiedOrders.entrySet()) {
             Long orderId = entry.getKey();
             OrderWithLines order = entry.getValue();
 
             if (order.deleted()) {
-                // Emit tombstone (null value for deletion)
                 collect(Row.ofKind(RowKind.DELETE, orderId, null, null, null));
                 orderState.remove(orderId);
             }
             else {
-                // Emit the order with lines
                 Object[] lineRows = order.linesList().stream()
                         .map(line -> Row.of(line.productId(), line.quantity(), line.price().toString()))
                         .toArray();
 
                 collect(Row.of(orderId, order.purchaser(), order.shippingAddress(), lineRows));
-
-                // Update state
-                orderState.put(orderId, OBJECT_MAPPER.writeValueAsString(order));
+                orderState.put(orderId, order);
             }
         }
-    }
-
-    private boolean isComplete(
-            MapView<String, String> expectedCounts,
-            MapView<String, String> actualCounts,
-            String txId) throws Exception {
-        String expected = expectedCounts.get(txId);
-        String actual = actualCounts.get(txId);
-
-        if (expected == null || actual == null) {
-            return false;
-        }
-
-        String[] expectedParts = expected.split(":");
-        String[] actualParts = actual.split(":");
-
-        int expectedOrders = Integer.parseInt(expectedParts[0]);
-        int expectedLines = Integer.parseInt(expectedParts[1]);
-        int actualOrders = Integer.parseInt(actualParts[0]);
-        int actualLines = Integer.parseInt(actualParts[1]);
-
-        return expectedOrders == actualOrders && expectedLines == actualLines;
-    }
-
-    private void cleanup(
-            MapView<String, String> expectedCounts,
-            MapView<String, String> actualCounts,
-            MapView<String, String> bufferedOrders,
-            MapView<String, String> bufferedLines,
-            ListView<String> pendingTxIds,
-            MapView<String, Long> txIdToCommitLsn,
-            String txId) throws Exception {
-        expectedCounts.remove(txId);
-        actualCounts.remove(txId);
-        bufferedOrders.remove(txId);
-        bufferedLines.remove(txId);
-        txIdToCommitLsn.remove(txId);
-        removePending(pendingTxIds, txId);
     }
 
     private void addToPendingIfNotPresent(ListView<String> pendingTxIds, String txId) throws Exception {
@@ -414,27 +423,6 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
         }
     }
 
-    private void incrementActualCount(MapView<String, String> actualCounts, String txId, boolean isOrder) throws Exception {
-        String current = actualCounts.get(txId);
-        int orders = 0;
-        int lines = 0;
-
-        if (current != null) {
-            String[] parts = current.split(":");
-            orders = Integer.parseInt(parts[0]);
-            lines = Integer.parseInt(parts[1]);
-        }
-
-        if (isOrder) {
-            orders++;
-        }
-        else {
-            lines++;
-        }
-
-        actualCounts.put(txId, orders + ":" + lines);
-    }
-
     private String extractTxId(String fullId) {
         return fullId.split(":")[0];
     }
@@ -443,127 +431,30 @@ public class TxAwareJoinAndAggregatePTF extends ProcessTableFunction<Row> implem
         return Long.parseLong(fullId.split(":")[1]);
     }
 
-    @SuppressWarnings("unchecked")
-    private List<String> parseJsonList(String json) throws JsonProcessingException {
-        return OBJECT_MAPPER.readValue(json, List.class);
+    private BufferedOrderEvent extractOrderEvent(Row order) {
+        String op = order.getFieldAs("op");
+        Row data = "d".equals(op) ? order.getFieldAs("before") : order.getFieldAs("after");
+
+        return new BufferedOrderEvent(
+                op,
+                data.getFieldAs("id"),
+                data.getFieldAs("order_date"),
+                data.getFieldAs("purchaser"),
+                data.getFieldAs("shipping_address"));
     }
 
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> parseEvent(String json) throws JsonProcessingException {
-        return OBJECT_MAPPER.readValue(json, Map.class);
+    private BufferedOrderLineEvent extractOrderLineEvent(Row orderLine) {
+        String op = orderLine.getFieldAs("op");
+        Row data = "d".equals(op) ? orderLine.getFieldAs("before") : orderLine.getFieldAs("after");
+
+        return new BufferedOrderLineEvent(
+                op,
+                ((Number) data.getFieldAs("id")).intValue(),
+                data.getFieldAs("order_id"),
+                data.getFieldAs("product_id"),
+                data.getFieldAs("quantity"),
+                data.getFieldAs("price"));
     }
 
-    private String serializeOrderEvent(Row order) throws JsonProcessingException {
-        Map<String, Object> event = new HashMap<>();
-        event.put("op", order.getFieldAs("op"));
-
-        Row before = order.getFieldAs("before");
-        Row after = order.getFieldAs("after");
-
-        if (before != null) {
-            event.put("before", rowToMap(before, "order"));
-        }
-        if (after != null) {
-            event.put("after", rowToMap(after, "order"));
-        }
-
-        return OBJECT_MAPPER.writeValueAsString(event);
-    }
-
-    private String serializeOrderLineEvent(Row orderLine) throws JsonProcessingException {
-        Map<String, Object> event = new HashMap<>();
-        event.put("op", orderLine.getFieldAs("op"));
-
-        Row before = orderLine.getFieldAs("before");
-        Row after = orderLine.getFieldAs("after");
-
-        if (before != null) {
-            event.put("before", rowToMap(before, "orderLine"));
-        }
-        if (after != null) {
-            event.put("after", rowToMap(after, "orderLine"));
-        }
-
-        return OBJECT_MAPPER.writeValueAsString(event);
-    }
-
-    private Map<String, Object> rowToMap(Row row, String type) {
-        Map<String, Object> map = new HashMap<>();
-        if ("order".equals(type)) {
-            map.put("id", row.getFieldAs("id"));
-            map.put("order_date", row.getFieldAs("order_date"));
-            map.put("purchaser", row.getFieldAs("purchaser"));
-            map.put("shipping_address", row.getFieldAs("shipping_address"));
-        }
-        else if ("orderLine".equals(type)) {
-            map.put("id", row.getFieldAs("id"));
-            map.put("order_id", row.getFieldAs("order_id"));
-            map.put("product_id", row.getFieldAs("product_id"));
-            map.put("quantity", row.getFieldAs("quantity"));
-            map.put("price", row.getFieldAs("price"));
-        }
-        return map;
-    }
-
-    @SuppressWarnings("unchecked")
-    private long getOrderId(Map<String, Object> event) {
-        Map<String, Object> data = (Map<String, Object>) event.get("after");
-        if (data == null) {
-            data = (Map<String, Object>) event.get("before");
-        }
-        return ((Number) data.get("id")).longValue();
-    }
-
-    @SuppressWarnings("unchecked")
-    private long getOrderIdFromLine(Map<String, Object> event) {
-        Map<String, Object> data = (Map<String, Object>) event.get("after");
-        if (data == null) {
-            data = (Map<String, Object>) event.get("before");
-        }
-        return ((Number) data.get("order_id")).longValue();
-    }
-
-    @SuppressWarnings("unchecked")
-    private int getLineId(Map<String, Object> event) {
-        Map<String, Object> data = (Map<String, Object>) event.get("after");
-        if (data == null) {
-            data = (Map<String, Object>) event.get("before");
-        }
-        return ((Number) data.get("id")).intValue();
-    }
-
-    @SuppressWarnings("unchecked")
-    private OrderWithLines createOrderFromEvent(Map<String, Object> event, long commitLsn) {
-        Map<String, Object> data = (Map<String, Object>) event.get("after");
-        long id = ((Number) data.get("id")).longValue();
-        int orderDate = ((Number) data.get("order_date")).intValue();
-        int purchaser = ((Number) data.get("purchaser")).intValue();
-        String shippingAddress = (String) data.get("shipping_address");
-
-        return OrderWithLines.create(id, LocalDate.ofEpochDay(orderDate), purchaser, shippingAddress, commitLsn);
-    }
-
-    @SuppressWarnings("unchecked")
-    private OrderWithLines updateOrderFromEvent(OrderWithLines existing, Map<String, Object> event, long commitLsn) {
-        Map<String, Object> data = (Map<String, Object>) event.get("after");
-        int orderDate = ((Number) data.get("order_date")).intValue();
-        int purchaser = ((Number) data.get("purchaser")).intValue();
-        String shippingAddress = (String) data.get("shipping_address");
-
-        return existing.withUpdatedOrder(LocalDate.ofEpochDay(orderDate), purchaser, shippingAddress, commitLsn);
-    }
-
-    @SuppressWarnings("unchecked")
-    private OrderLine createOrderLineFromEvent(Map<String, Object> event) {
-        Map<String, Object> data = (Map<String, Object>) event.get("after");
-        int id = ((Number) data.get("id")).intValue();
-        int orderId = ((Number) data.get("order_id")).intValue();
-        int productId = ((Number) data.get("product_id")).intValue();
-        int quantity = ((Number) data.get("quantity")).intValue();
-        BigDecimal price = new BigDecimal(data.get("price").toString());
-
-        return new OrderLine(id, orderId, productId, quantity, price);
-    }
-
-    private record TxInfo(String txId, long commitLsn) {}
+    private record TxWithLsn(String txId, long commitLsn) {}
 }
